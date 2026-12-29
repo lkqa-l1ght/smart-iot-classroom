@@ -232,13 +232,6 @@ function App() {
           <div><span>Đồng bộ web</span><strong>{live ? "Thời gian thực" : "Định kỳ"}</strong></div>
         </section>
 
-        <p className="notice" role="status">
-          Đèn vàng{!current && state ? " (lần cuối)" : ""}: {!state ? "Chưa có trạng thái."
-            : state.yellow_status === "on" ? "Sáng (AUTO)."
-            : state.yellow_status === "off" ? "Tắt (MANUAL)."
-            : "Cần nạp firmware mới để hiển thị đèn báo AUTO."}
-        </p>
-
         <SensorDashboard sample={sample} live={live} online={online}
           settings={current && state?.settings_synced && settings?.version === state.settings_version ? settings : null}
           sensors={current ? state : null} />

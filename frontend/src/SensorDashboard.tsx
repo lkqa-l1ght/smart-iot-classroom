@@ -65,10 +65,6 @@ export function SensorDashboard({ sample, live, online, settings, sensors }: Pro
           </article>
         ))}
       </div>
-      <p className="history-caption">
-        {latest?.mic_dbfs == null ? "Chưa có dữ liệu mic." :
-          "Mic hiển thị mức RMS cao nhất trong 5 giây. Càng gần 0 dBFS, tín hiệu càng mạnh."}
-      </p>
       {latestStatus === "error" && (
         <p className="sensor-message" role="status">Chưa tải được số đo mới nhất từ backend.</p>
       )}
