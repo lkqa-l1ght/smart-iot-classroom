@@ -1,8 +1,10 @@
 // ============================================================================
-// MODULE MICRO I2S (INMP441) - ĐO MỨC ÂM THANH & THU ÂM GIỌNG NÓI
+// MODULE MICRO I2S (INMP441) - ĐO MỨC ÂM THANH & THU ÂM GIỌNG NÓI 16 kHz MU-LAW
 // - Đọc bus I2S 16 kHz / 32-bit stereo (kênh trái) liên tục trên Core 1.
-// - Lọc thông cao (~100 Hz) loại DC/tiếng ù + lọc thông thấp FIR 11-tap hạ xuống 8 kHz.
-// - Đo đỉnh âm lượng dBFS và thu tối đa 2 giây, dừng sớm sau khoảng lặng.
+// - Lọc thông cao (~100 Hz) loại DC/tiếng ù, giữ nguyên 16 kHz và nén G.711 mu-law 8-bit
+//   (dải động logarit 14-bit, không clipping khi nói gần, nhẹ bằng 1/2 PCM 16-bit).
+// - Bỏ 50 ms đầu tránh tiếng click nút bấm, VAD nền động (không kẹt khi quạt chạy)
+//   và tự cắt khoảng lặng thừa đầu/cuối trước khi gửi lên server.
 // ============================================================================
 #include "microphone.h"
 #include <Arduino.h>
@@ -16,10 +18,10 @@
 
 namespace microphone {
 namespace {
-// ======================== 1. CẤU HÌNH CHÂN I2S & BỘ LỌC TÍN HIỆU ========================
+// ======================== 1. CẤU HÌNH CHÂN I2S, LỌC & NÉN MU-LAW ========================
 constexpr int kClock = 14, kWordSelect = 27, kData = 39;
 constexpr int kChannel = 0;  // L/R grounded. Use 1 for right.
-constexpr int kRate = 2 * kRecordingRate;
+constexpr int kRate = kRecordingRate;
 I2SClass bus;
 portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 float peak = NAN;
@@ -27,62 +29,118 @@ uint32_t lastValid = 0;
 bool busReady = false;
 
 std::atomic<bool> recording{false};
-int16_t* recBuffer = nullptr;
+uint8_t* recBuffer = nullptr;
 size_t recTarget = 0;
 size_t recWritten = 0;
+size_t recClickSkip = 0;
 SemaphoreHandle_t recDone = nullptr;
 
-// 11-tap half-band low-pass (sum = 512), applied before 16 kHz -> 8 kHz.
-constexpr int kTaps = 11;
-constexpr int32_t kFir[kTaps] = {3, 0, -25, 0, 150, 256, 150, 0, -25, 0, 3};
-constexpr float kHighPass = 0.96f;  // About 100 Hz at 16 kHz: removes DC and rumble.
+// ~100 Hz high-pass at 16 kHz: removes DC offset and low-frequency fan rumble.
+constexpr float kHighPass = 0.96f;
+// Discard the first 50 ms after trigger to suppress mechanical switch clicks.
+constexpr size_t kClickSkipSamples = kRecordingRate / 20;
 
-// Estimate background from the quietest 60 ms of this recording. Recheck
-// the short history as the floor drops, so speech can start on frame one.
-constexpr size_t kFrameSamples = kRecordingRate / 50;  // 20 ms
-constexpr size_t kMaxFrames = 100;
+// 20 ms VAD frames (320 samples @ 16 kHz). Max 2.3 s = 115 frames.
+constexpr size_t kFrameSamples = kRecordingRate / 50;
+constexpr size_t kMaxFrames = 125;
 uint16_t frameLevels[kMaxFrames];
+uint32_t frameAbsSum = 0;
+size_t frameSamplePos = 0;
 
-bool speechEnded() {
-    const size_t frames = recWritten / kFrameSamples;
-    if (frames > kMaxFrames) return false;
-    uint32_t magnitude = 0;
-    for (size_t i = recWritten - kFrameSamples; i < recWritten; ++i) {
-        magnitude += std::abs(static_cast<int>(recBuffer[i]));
+// ITU-T G.711 mu-law encoder: preserves 14-bit dynamic range in 1 byte/sample.
+uint8_t encodeUlaw(int16_t pcm) {
+    constexpr int kBias = 0x84;
+    constexpr int kClip = 32635;
+    int sample = pcm;
+    uint8_t sign = 0;
+    if (sample < 0) {
+        sign = 0x80;
+        sample = -sample;
     }
-    frameLevels[frames - 1] = magnitude / kFrameSamples;
-    if (frames < 36) return false;  // At least 720 ms, even with a button click.
+    if (sample > kClip) {
+        sample = kClip;
+    }
+    sample += kBias;
+    int exponent = 7;
+    for (int mask = 0x4000; exponent > 0 && (sample & mask) == 0; --exponent, mask >>= 1) {}
+    const int mantissa = (sample >> (exponent + 3)) & 0x0F;
+    return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
+}
 
-    int floorLevel = 256;
+struct VadStats {
+    uint32_t floorLevel;
+    uint32_t threshold;
+    uint32_t quiet;
+    uint32_t peakLevel;
+    int firstActive;
+    int lastActive;
+    size_t active;
+    size_t trailing;
+    unsigned bursts;
+};
+
+VadStats analyzeFrames(size_t frames) {
+    VadStats stats{65535, 45, 30, 0, -1, -1, 0, 0, 0};
+    if (frames < 3) {
+        for (size_t i = 0; i < frames; ++i) {
+            if (frameLevels[i] > stats.peakLevel) stats.peakLevel = frameLevels[i];
+        }
+        stats.floorLevel = stats.peakLevel;
+        return stats;
+    }
+
+    // Dynamic noise floor from the quietest 60 ms window (works even with a running fan).
     for (size_t i = 2; i < frames; ++i) {
-        const int mean = (frameLevels[i - 2] + frameLevels[i - 1] + frameLevels[i]) / 3;
-        if (mean < floorLevel) floorLevel = mean;
+        const uint32_t mean = (static_cast<uint32_t>(frameLevels[i - 2]) +
+                               frameLevels[i - 1] + frameLevels[i]) / 3;
+        if (mean < stats.floorLevel) stats.floorLevel = mean;
     }
-    const int threshold = std::max(48, floorLevel * 2);
-    // Keep faint trailing consonants even when a stronger level is needed
-    // to distinguish speech from a steady fan.
-    const int quiet = std::max(32, floorLevel * 3 / 2);
-    size_t trailing = 0;
-    while (trailing < frames && frameLevels[frames - 1 - trailing] < quiet) ++trailing;
-    if (trailing < 11) return false;
+    for (size_t i = 0; i < frames; ++i) {
+        if (frameLevels[i] > stats.peakLevel) stats.peakLevel = frameLevels[i];
+    }
 
-    size_t active = 0;
+    stats.threshold = std::max<uint32_t>(45, (stats.floorLevel * 12) / 5 + 18);
+    stats.quiet = std::max<uint32_t>(30, (stats.floorLevel * 8) / 5 + 12);
+
+    while (stats.trailing < frames && frameLevels[frames - 1 - stats.trailing] < stats.quiet) {
+        ++stats.trailing;
+    }
+
     size_t run = 0;
     size_t gap = 0;
-    unsigned bursts = 0;
-    for (size_t i = 0; i < frames - trailing; ++i) {
-        if (frameLevels[i] >= threshold) {
-            ++active;
+    for (size_t i = 0; i < frames - stats.trailing; ++i) {
+        if (frameLevels[i] >= stats.threshold) {
+            if (stats.firstActive < 0) stats.firstActive = static_cast<int>(i);
+            stats.lastActive = static_cast<int>(i);
+            ++stats.active;
             gap = 0;
-            if (++run == 4) ++bursts;
-        } else if (++gap >= 2) {
+            if (++run == 4) ++stats.bursts;  // 80 ms sustained speech
+        } else if (++gap >= 3) {             // 60 ms inter-syllable pause
             run = 0;
         }
     }
-    // Two distinct syllables can finish after 220 ms of quiet. Keep the
-    // original 360 ms grace period for a single word or unclear separation.
-    if (bursts >= 2 && active >= 10) return true;
-    return frames >= 50 && active >= 8 && trailing >= 18;
+    return stats;
+}
+
+bool speechEnded(size_t frames) {
+    if (frames < 28 || frames > kMaxFrames) {  // Minimum 560 ms after click skip.
+        return false;
+    }
+    const VadStats stats = analyzeFrames(frames);
+    // Stop early at 1.8 s if the user stayed silent.
+    if (frames >= 90 && stats.active < 3) {
+        return true;
+    }
+    if (stats.firstActive < 0 || stats.trailing < 13) {  // Need at least 260 ms quiet tail.
+        return false;
+    }
+    const size_t speechSpan = static_cast<size_t>(stats.lastActive - stats.firstActive + 1);
+    // Two distinct syllables (typical Vietnamese 2-word command) -> stop after 260 ms quiet.
+    if (stats.bursts >= 2 && speechSpan >= 17 && stats.active >= 10) {
+        return true;
+    }
+    // Single continuous speech envelope -> stop after 340 ms quiet.
+    return stats.active >= 14 && speechSpan >= 19 && stats.trailing >= 17;
 }
 
 // ======================== 2. TASK ĐỌC MICRO NỀN (CHẠY TRÊN CORE 1) ========================
@@ -91,10 +149,7 @@ void sample(void*) {
     int count = 0;
     double sum = 0, squares = 0;
     float hpOut = 0, hpPrev = 0;
-    int32_t history[kTaps] = {};
-    int head = 0;
-    bool emit = false;
-    // Discard start-up transients.
+    // Discard I2S start-up transients.
     int skip = kRate / 4;
     for (;;) {
         const size_t bytes = bus.readBytes(reinterpret_cast<char*>(frames), sizeof(frames));
@@ -102,7 +157,7 @@ void sample(void*) {
         if (frameCount == 0) {
             count = 0;
             sum = squares = 0;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         for (size_t f = 0; f < frameCount; ++f) {
@@ -110,26 +165,38 @@ void sample(void*) {
             const int32_t raw24 = frames[f][kChannel] >> 8;  // Signed 24-bit, left aligned
             const double x = static_cast<double>(raw24);
 
-            // The filters run all the time so they are settled when recording starts.
+            // Keep the high-pass filter settled continuously so recording starts cleanly.
             hpOut = kHighPass * (hpOut + raw24 - hpPrev);
             hpPrev = raw24;
-            history[head] = static_cast<int32_t>(hpOut);
-            head = (head + 1) % kTaps;
-            emit = !emit;
-            if (emit && recording.load() && recWritten < recTarget) {
-                int64_t acc = 0;
-                for (int t = 0; t < kTaps; ++t) {
-                    acc += static_cast<int64_t>(kFir[t]) * history[(head + t) % kTaps];
-                }
-                // /512 for the filter, then 24 -> 16 bit keeping 8x (18 dB) of digital gain,
-                // so quiet speech is not quantized away before normalization.
-                int32_t v = static_cast<int32_t>(acc >> (9 + 5));
-                if (v > 32767) v = 32767;
-                else if (v < -32768) v = -32768;
-                recBuffer[recWritten++] = static_cast<int16_t>(v);
-                if (recWritten >= recTarget || (recWritten % kFrameSamples == 0 && speechEnded())) {
-                    recording.store(false);
-                    xSemaphoreGive(recDone);
+
+            if (recording.load() && recWritten < recTarget) {
+                if (recClickSkip > 0) {
+                    --recClickSkip;
+                } else {
+                    // 24-bit -> 16-bit with +6 dB gain (>> 7): prevents hard-clipping up to -6 dBFS
+                    // while mu-law preserves full 14-bit dynamic range for quiet voices.
+                    int32_t v = static_cast<int32_t>(hpOut) >> 7;
+                    if (v > 32767) v = 32767;
+                    else if (v < -32768) v = -32768;
+
+                    recBuffer[recWritten++] = encodeUlaw(static_cast<int16_t>(v));
+                    frameAbsSum += static_cast<uint32_t>(v < 0 ? -v : v);
+                    if (++frameSamplePos >= kFrameSamples) {
+                        const size_t frameIdx = (recWritten / kFrameSamples) - 1;
+                        if (frameIdx < kMaxFrames) {
+                            const uint32_t avg = frameAbsSum / kFrameSamples;
+                            frameLevels[frameIdx] = static_cast<uint16_t>(avg > 65535 ? 65535 : avg);
+                        }
+                        frameAbsSum = 0;
+                        frameSamplePos = 0;
+                        if (recWritten >= recTarget || speechEnded(recWritten / kFrameSamples)) {
+                            recording.store(false);
+                            xSemaphoreGive(recDone);
+                        }
+                    } else if (recWritten >= recTarget) {
+                        recording.store(false);
+                        xSemaphoreGive(recDone);
+                    }
                 }
             }
 
@@ -153,7 +220,7 @@ void sample(void*) {
 }
 }  // namespace
 
-// ======================== 3. KHỞI TẠO & HÀM THU ÂM GIỌNG NÓI (AUTO-GAIN) ========================
+// ======================== 3. KHỞI TẠO & HÀM THU ÂM GIỌNG NÓI ========================
 void begin() {
     recDone = xSemaphoreCreateBinary();
     bus.setPins(kClock, kWordSelect, -1, kData);
@@ -177,14 +244,17 @@ float takePeakDbfs() {
     return result;
 }
 
-bool startRecording(int16_t* samples, size_t count) {
-    if (!busReady || !samples || count == 0 || !recDone || recording.load()) {
+bool startRecording(uint8_t* buffer, size_t maxBytes) {
+    if (!busReady || !buffer || maxBytes == 0 || !recDone || recording.load()) {
         return false;
     }
     xSemaphoreTake(recDone, 0);
-    recBuffer = samples;
-    recTarget = count;
+    recBuffer = buffer;
+    recTarget = maxBytes;
     recWritten = 0;
+    recClickSkip = kClickSkipSamples;
+    frameAbsSum = 0;
+    frameSamplePos = 0;
     recording.store(true);
     return true;
 }
@@ -202,26 +272,23 @@ size_t finishRecording(int& level) {
         return 0;
     }
 
-    // Use a percentile, not the maximum, so one button click cannot set the gain.
-    static uint16_t histogram[1025];
-    memset(histogram, 0, sizeof(histogram));
-    for (size_t i = 0; i < recWritten; ++i) {
-        const int32_t v = recBuffer[i];
-        ++histogram[(v < 0 ? -v : v) >> 5];
-    }
-    size_t above = 0;
-    int bin = 1024;
-    while (bin > 0 && (above += histogram[bin]) <= recWritten / 200) --bin;
-    level = bin * 32 + 16;
+    const size_t totalFrames = std::min(recWritten / kFrameSamples, kMaxFrames);
+    const VadStats stats = analyzeFrames(totalFrames);
+    level = static_cast<int>(stats.peakLevel);
 
-    float gain = 22000.0f / static_cast<float>(level);
-    if (gain > 16.0f) gain = 16.0f;
-    if (gain < 1.0f) gain = 1.0f;
-    for (size_t i = 0; i < recWritten; ++i) {
-        int32_t scaled = static_cast<int32_t>(recBuffer[i] * gain);
-        if (scaled > 32767) scaled = 32767;
-        else if (scaled < -32768) scaled = -32768;
-        recBuffer[i] = static_cast<int16_t>(scaled);
+    // Trim long leading/trailing silence (keep 120 ms before speech and 160 ms after)
+    // to shrink HTTPS payload and speed up server-side decoding.
+    if (stats.firstActive >= 0 && stats.lastActive >= stats.firstActive) {
+        const size_t startFrame = stats.firstActive > 6 ? static_cast<size_t>(stats.firstActive - 6) : 0;
+        const size_t endFrame = std::min(totalFrames, static_cast<size_t>(stats.lastActive + 9));
+        const size_t startByte = startFrame * kFrameSamples;
+        const size_t trimmedBytes = (endFrame - startFrame) * kFrameSamples;
+        if (trimmedBytes >= kFrameSamples * 12 && startByte + trimmedBytes <= recWritten) {
+            if (startByte > 0) {
+                memmove(recBuffer, recBuffer + startByte, trimmedBytes);
+            }
+            return trimmedBytes;
+        }
     }
     return recWritten;
 }

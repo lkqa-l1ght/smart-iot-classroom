@@ -244,7 +244,7 @@ function App() {
           sensors={current ? state : null} />
 
         <h2 className="controls-heading" id="controls-heading">Điều khiển thiết bị</h2>
-        <VoiceControl disabled={!current || !!pending} onExecuted={() => refresh.current()} />
+        <VoiceControl disabled={!available || !!pending} onExecuted={() => refresh.current()} />
         <Automation settings={settings} mode={current ? state?.mode : undefined}
           pending={pending} send={send} />
         {feedback && <p className={`feedback ${feedback.tone}`} role="status">{feedback.text}</p>}

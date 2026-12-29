@@ -1,6 +1,7 @@
 // ============================================================================
 // MODULE ĐIỀU KHIỂN GIỌNG NÓI TRÊN ESP32 (VOICE CLIENT -> RENDER HTTPS)
-// - Thu tối đa 2 giây âm thanh WAV 16-bit 8 kHz vào bộ đệm tĩnh.
+// - Thu tối đa 2.3 giây âm thanh WAV G.711 mu-law 8-bit 16 kHz (36.8 KB) vào bộ đệm tĩnh,
+//   tự dừng sớm và cắt khoảng lặng thừa để payload thực tế chỉ ~12-20 KB.
 // - Tạm dừng MQTT TLS (giải phóng ~45 KB RAM) và bắt tay HTTPS song song lúc người dùng đang nói.
 // - Gửi POST /api/voice/audio kèm X-Voice-Token, nhận lệnh trực tiếp (fan/led) và báo lên OLED.
 // ============================================================================
@@ -28,11 +29,11 @@ namespace voice_client {
 void showStatus(const char* text);
 
 namespace {
-// ======================== 1. BỘ ĐỆM WAV TĨNH & BIẾN TRẠNG THÁI ========================
+// ======================== 1. BỘ ĐỆM WAV MU-LAW TĨNH & BIẾN TRẠNG THÁI ========================
 constexpr uint32_t kSampleRate = microphone::kRecordingRate;
-constexpr size_t kRecordSamples = kSampleRate * 2;
+constexpr size_t kRecordBytes = (kSampleRate * 23) / 10;  // Max 2.3 s @ 16 kHz mu-law (36,800 B).
 constexpr size_t kHeaderBytes = 44;
-alignas(int16_t) uint8_t wavBuffer[kHeaderBytes + kRecordSamples * sizeof(int16_t)];
+uint8_t wavBuffer[kHeaderBytes + kRecordBytes];
 std::atomic<bool> busy{false};
 uint32_t commandPressedMs = 0;  // Written before task creation, protected by busy.
 portMUX_TYPE actionGuard = portMUX_INITIALIZER_UNLOCKED;
@@ -40,13 +41,13 @@ bool hasPendingAction = false;
 Action pendingAction{};
 
 constexpr uint32_t kStatusMs = 4000;
-constexpr int kMinSpeechLevel = 160;  // See "level=" in Render logs before changing.
+constexpr int kMinSpeechLevel = 45;  // Peak 20 ms frame level in >> 7 scale; see Render logs.
 std::atomic<const char*> status{nullptr};
 std::atomic<uint32_t> statusMs{0};
 std::atomic<bool> listening{false};
 int lastError = 0;  // Reported to the server with the next upload.
 
-// ======================== 2. ĐÓNG GÓI HEADER WAV & QUẢN LÝ TẠM DỪNG MQTT ========================
+// ======================== 2. ĐÓNG GÓI HEADER WAV MU-LAW & TẠM DỪNG MQTT ========================
 void writeLe16(uint8_t* dst, uint16_t value) {
     dst[0] = value & 0xFF;
     dst[1] = (value >> 8) & 0xFF;
@@ -59,18 +60,18 @@ void writeLe32(uint8_t* dst, uint32_t value) {
     dst[3] = (value >> 24) & 0xFF;
 }
 
-void writeWavHeader(uint8_t* header, uint32_t dataBytes) {
+void writeMulawWavHeader(uint8_t* header, uint32_t dataBytes) {
     memcpy(header + 0, "RIFF", 4);
     writeLe32(header + 4, 36 + dataBytes);
     memcpy(header + 8, "WAVE", 4);
     memcpy(header + 12, "fmt ", 4);
-    writeLe32(header + 16, 16);               // PCM chunk size
-    writeLe16(header + 20, 1);                // AudioFormat = PCM
-    writeLe16(header + 22, 1);                // Mono
-    writeLe32(header + 24, kSampleRate);      // SampleRate = 8000 Hz
-    writeLe32(header + 28, kSampleRate * 2);  // ByteRate = SampleRate * 1 * 2
-    writeLe16(header + 32, 2);                // BlockAlign = 2
-    writeLe16(header + 34, 16);               // BitsPerSample = 16
+    writeLe32(header + 16, 16);           // fmt chunk size
+    writeLe16(header + 20, 7);            // AudioFormat = 7 (WAVE_FORMAT_MULAW)
+    writeLe16(header + 22, 1);            // Mono
+    writeLe32(header + 24, kSampleRate);  // SampleRate = 16000 Hz
+    writeLe32(header + 28, kSampleRate);  // ByteRate = SampleRate * 1 * 1
+    writeLe16(header + 32, 1);            // BlockAlign = 1
+    writeLe16(header + 34, 8);            // BitsPerSample = 8
     memcpy(header + 36, "data", 4);
     writeLe32(header + 40, dataBytes);
 }
@@ -107,7 +108,7 @@ void fail(const char* text, int error) {
 // vTaskDelete(), which never returns. Otherwise every command leaks a session.
 void runCommand() {
     const uint32_t startedMs = commandPressedMs;
-    if (!microphone::startRecording(reinterpret_cast<int16_t*>(wavBuffer + kHeaderBytes), kRecordSamples)) {
+    if (!microphone::startRecording(wavBuffer + kHeaderBytes, kRecordBytes)) {
         fail("MIC FAIL", -100);
         return;
     }
@@ -118,7 +119,7 @@ void runCommand() {
     const uint32_t pausedMs = millis();
     NetworkClientSecure client;
     client.setInsecure();  // Saves RAM, but does not verify the server certificate.
-    client.setHandshakeTimeout(12);
+    client.setHandshakeTimeout(10);
     VoiceHttpClient http;
     http.setReuse(true);
     http.setConnectTimeout(8000);
@@ -129,10 +130,10 @@ void runCommand() {
     if (preconnected) client.setNoDelay(true);
 
     int level = 0;
-    const size_t samples = microphone::finishRecording(level);
+    const size_t dataBytes = microphone::finishRecording(level);
     listening.store(false);
     showStatus("WAIT SERVER");
-    if (!samples) {
+    if (!dataBytes) {
         client.stop();
         fail("MIC FAIL", -101);
         return;
@@ -147,11 +148,10 @@ void runCommand() {
         fail("CONN FAIL", -1);
         return;
     }
-    const size_t dataBytes = samples * sizeof(int16_t);
-    writeWavHeader(wavBuffer, dataBytes);
+    writeMulawWavHeader(wavBuffer, dataBytes);
     http.setConnectTimeout(12000);
     char diagnostics[96];
-    const uint32_t audioMs = samples * 1000 / kSampleRate;
+    const uint32_t audioMs = dataBytes * 1000 / kSampleRate;
     snprintf(diagnostics, sizeof(diagnostics), "level=%d,heap=%u,last=%d,audio_ms=%u,ready_ms=%u", level,
              static_cast<unsigned>(ESP.getFreeHeap()), lastError, audioMs, millis() - startedMs);
 
@@ -170,12 +170,12 @@ void runCommand() {
         client.stop();
         // Retry only quick transport failures. Safe: this endpoint only returns a decision.
         if (attempt > 0 || code > 0 || millis() - started > 8000) break;
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(150));
     }
 
-    Serial.printf("Voice: audio=%u ms, MQTT pause=%u ms, TLS=%u ms (ok=%d), ready=%u ms, POST=%u ms, code=%d\n",
-                  audioMs, pausedMs - pauseStartMs, connectedMs - pausedMs, preconnected,
-                  postMs - startedMs, millis() - postMs, code);
+    Serial.printf("Voice: audio=%u ms (%u B), MQTT pause=%u ms, TLS=%u ms (ok=%d), ready=%u ms, POST=%u ms, code=%d\n",
+                  audioMs, static_cast<unsigned>(kHeaderBytes + dataBytes), pausedMs - pauseStartMs,
+                  connectedMs - pausedMs, preconnected, postMs - startedMs, millis() - postMs, code);
     if (code != 200) {
         fail(code == 401 ? "BAD TOKEN"
              : code == 422 ? "NOT CLEAR"

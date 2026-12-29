@@ -304,7 +304,7 @@ void networkTask(void*) {
             socketClient.stop();
             pausedState.store(true);
             nextConnectMs = 0;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         pausedState.store(false);
@@ -344,7 +344,7 @@ void networkTask(void*) {
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -383,7 +383,7 @@ void pauseNetwork() {
     pauseRequested.store(true);
     const uint32_t start = millis();
     while (!pausedState.load() && millis() - start < 3000) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
