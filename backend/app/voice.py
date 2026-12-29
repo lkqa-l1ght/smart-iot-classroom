@@ -1,8 +1,8 @@
-"""Nhận dạng lệnh giọng nói 2 tầng tối ưu độ trễ và độ ổn định:
-- Hỗ trợ cả WAV PCM 16-bit (8/16 kHz) và WAV G.711 mu-law 8-bit (8/16 kHz).
-- Tầng 1: Vosk cục bộ trên server (fast-path ~25 ms khi đủ tin cậy, từ chối nhanh khi phủ định rõ).
-- Tầng 2: Fallback Cloud STT (Groq Whisper keep-alive / Gemini Flash-Lite keep-alive) khi mơ hồ,
-  có tự động dự phòng chéo giữa các provider và không để Vosk phủ quyết nhầm kết quả từ Cloud.
+"""Nhận dạng lệnh giọng nói ưu tiên độ ổn định với 3 tầng dự phòng:
+- Giải mã WAV PCM 16-bit (8/16 kHz) và WAV G.711 mu-law 8-bit (8/16 kHz), khử DC và chuẩn hóa âm lượng.
+- Khi có Cloud STT: ưu tiên Groq Whisper (verbose_json chống ảo giác) -> tự động dự phòng sang Gemini
+  Flash-Lite -> dự phòng cuối cùng bằng Vosk cục bộ nếu toàn bộ Cloud lỗi/hết quota.
+- Khi không cấu hình Cloud key: chạy trực tiếp bằng Vosk cục bộ trên server.
 """
 import audioop
 import base64
@@ -26,13 +26,9 @@ from .schemas import ActuatorRequest
 
 logger = logging.getLogger(__name__)
 NEGATIONS = {"đừng", "không", "chưa", "khỏi", "cấm", "thôi"}
-# ASCII-normalized negation tokens blocked unconditionally in parse_voice_command.
 _NORM_NEGATIONS = {"dung", "khong", "chua", "khoi", "cam", "thoi", "ko"}
 
-# Grammar gọn và sạch cho Vosk small-vn-0.4:
-# - Bao gồm đủ 4 lệnh + biến thể tự nhiên ("mở đèn", "bật đèn đi", ...).
-# - Giữ các cụm phủ định và cụm ngoài lề thực tế để chống kích hoạt nhầm.
-# - Loại bỏ các âm tiết dễ bắt nhầm tiếng rè/quạt (vd: "xin", "vi" tách lẻ, "thắt", "đài").
+# Grammar gọn cho Vosk cục bộ (dùng ở chế độ offline hoặc khi Cloud gặp sự cố).
 GRAMMAR = json.dumps([
     "bật đèn", "tắt đèn", "bật quạt", "tắt quạt",
     "mở đèn", "mở quạt",
@@ -46,18 +42,14 @@ GRAMMAR = json.dumps([
     "điện thoại", "nước", "bạn", "cái", "[unk]",
 ], ensure_ascii=False)
 
-# Ngưỡng tin cậy cho tầng 1 (Vosk).
-CLOUD_MIN_WORD_CONF = 0.85
-CLOUD_AVG_WORD_CONF = 0.90
 OFFLINE_MIN_WORD_CONF = 0.72
 OFFLINE_AVG_WORD_CONF = 0.80
 NEGATION_REJECT_CONF = 0.85
-OTHER_REJECT_CONF = 0.92
 
-# Padding im lặng 16 kHz (150 ms đầu + 250 ms cuối) giúp Kaldi MFCC/TDNN ổn định biên âm tiết.
+# Padding im lặng 16 kHz (150 ms đầu + 250 ms cuối) cho Kaldi MFCC/TDNN.
 _VOSK_LEAD_SILENCE = b"\x00" * (16000 * 2 * 150 // 1000)
 _VOSK_TAIL_SILENCE = b"\x00" * (16000 * 2 * 250 // 1000)
-_MAX_AUDIO_SECONDS = 3.5
+_MAX_AUDIO_SECONDS = 4.0
 _MIN_AUDIO_SECONDS = 0.12
 
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite")
@@ -67,9 +59,10 @@ GROQ_PATH = "/openai/v1/audio/transcriptions"
 GROQ_MODEL = "whisper-large-v3-turbo"
 UNKNOWN = "không rõ"
 
-# ESP32 chờ tối đa 30 s cho toàn bộ HTTP POST.
-ATTEMPT_TIMEOUT_S = 8.0
-TOTAL_TIMEOUT_S = 18.0
+# ESP32 chờ tối đa 30 s cho mỗi HTTP POST; giữ tổng ngân sách <= 22 s để luôn trả kịp.
+ATTEMPT_TIMEOUT_S = 10.0
+TOTAL_TIMEOUT_S = 22.0
+KEEPALIVE_MAX_IDLE_S = 45.0
 RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 
 
@@ -101,15 +94,18 @@ def load_voice_model() -> vosk.Model | None:
 
 
 def _normalize_pcm16(pcm: bytes) -> bytes:
-    """Chuẩn hóa âm lượng theo phân vị ~99.5% khi tín hiệu còn nhỏ, tránh bị ảnh hưởng bởi 1 xung nhọn."""
+    """Khử DC offset và chuẩn hóa âm lượng theo phân vị ~99.5% khi tín hiệu còn nhỏ."""
     sample_count = len(pcm) // 2
     if sample_count == 0:
         return pcm
+    dc = audioop.avg(pcm, 2)
+    if abs(dc) > 16:
+        pcm = audioop.bias(pcm, 2, -dc)
+
     peak = audioop.max(pcm, 2)
     if peak <= 0 or peak >= 18000:
         return pcm
 
-    # Lấy mẫu thưa bước 4 để tính phân vị 99.5% rất nhanh (<0.5 ms cho 2.5s @ 16kHz).
     step = max(1, sample_count // 8000)
     samples = struct.unpack_from(f"<{sample_count}h", pcm)
     mags = sorted(abs(samples[i]) for i in range(0, sample_count, step))
@@ -117,7 +113,7 @@ def _normalize_pcm16(pcm: bytes) -> bytes:
     ref = max(p995, peak // 3)
     if ref <= 0 or ref >= 18000:
         return pcm
-    gain = min(16.0, 22000.0 / ref)
+    gain = min(20.0, 22000.0 / ref)
     if gain <= 1.1:
         return pcm
     return audioop.mul(pcm, 2, gain)
@@ -169,7 +165,7 @@ def decode_wav_to_pcm16k(wav_bytes: bytes) -> DecodedAudio | None:
     duration_s = sample_count / rate
     if duration_s < _MIN_AUDIO_SECONDS or duration_s > _MAX_AUDIO_SECONDS:
         return None
-    if audioop.max(pcm, 2) < 80:
+    if audioop.max(pcm, 2) < 60:
         return None
 
     if rate == 8000:
@@ -184,7 +180,7 @@ def decode_wav_to_pcm16k(wav_bytes: bytes) -> DecodedAudio | None:
 
 
 def encode_pcm16k_wav(pcm16k: bytes) -> bytes:
-    """Đóng gói PCM 16 kHz 16-bit mono thành file WAV chuẩn để gửi cho Gemini / Groq."""
+    """Đóng gói PCM 16 kHz 16-bit mono thành file WAV chuẩn cho Cloud STT."""
     data_size = len(pcm16k)
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
@@ -195,8 +191,8 @@ def encode_pcm16k_wav(pcm16k: bytes) -> bytes:
     return header + pcm16k
 
 
-# ======================== 2. TẦNG 1: NHẬN DẠNG NHANH CỤC BỘ BẰNG VOSK ========================
-def recognize_local(pcm16k: bytes, model: vosk.Model, *, has_cloud: bool) -> LocalResult:
+# ======================== 2. NHẬN DẠNG CỤC BỘ BẰNG VOSK (OFFLINE / DỰ PHÒNG) ========================
+def recognize_local(pcm16k: bytes, model: vosk.Model) -> LocalResult:
     started = time.perf_counter()
     padded = _VOSK_LEAD_SILENCE + pcm16k + _VOSK_TAIL_SILENCE
     recognizer = vosk.KaldiRecognizer(model, 16000, GRAMMAR)
@@ -215,40 +211,40 @@ def recognize_local(pcm16k: bytes, model: vosk.Model, *, has_cloud: bool) -> Loc
     if not tokens or not word_pairs:
         return LocalResult("ambiguous", text, word_pairs, elapsed_ms)
 
-    # 1) Phủ định rõ ràng (độ tin cậy cao) -> từ chối nhanh để bảo vệ an toàn.
     neg_confs = [conf for word, conf in word_pairs if word in NEGATIONS]
     if neg_confs and max(neg_confs) >= NEGATION_REJECT_CONF:
         return LocalResult("reject", text, word_pairs, elapsed_ms)
 
-    # 2) Lệnh hợp lệ sạch (không chứa [unk] và không chứa phủ định) -> chấp nhận nhanh (~25 ms).
     if "[unk]" not in tokens and not NEGATIONS.intersection(tokens):
         command, _ = parse_voice_command(text)
         min_conf = min(conf for _, conf in word_pairs)
         avg_conf = sum(conf for _, conf in word_pairs) / len(word_pairs)
-        if command is not None:
-            min_req = CLOUD_MIN_WORD_CONF if has_cloud else OFFLINE_MIN_WORD_CONF
-            avg_req = CLOUD_AVG_WORD_CONF if has_cloud else OFFLINE_AVG_WORD_CONF
-            if min_conf >= min_req and avg_conf >= avg_req:
-                return LocalResult("accept", text, word_pairs, elapsed_ms)
-        elif len(word_pairs) >= 2 and min_conf >= OTHER_REJECT_CONF:
-            # Câu ngoài lề rất rõ ràng (vd: "mở cửa", "đóng cửa", "cảm ơn") -> từ chối nhanh.
-            return LocalResult("reject", text, word_pairs, elapsed_ms)
+        if command is not None and min_conf >= OFFLINE_MIN_WORD_CONF and avg_conf >= OFFLINE_AVG_WORD_CONF:
+            return LocalResult("accept", text, word_pairs, elapsed_ms)
 
-    # 3) Mọi trường hợp mơ hồ (nhiễu quạt, có [unk], độ tin cậy thấp) -> chuyển Cloud STT quyết định.
     return LocalResult("ambiguous", text, word_pairs, elapsed_ms)
 
 
-# ======================== 3. KẾT NỐI HTTPS KEEP-ALIVE (GEMINI & GROQ) ========================
+# ======================== 3. KẾT NỐI HTTPS KEEP-ALIVE CÓ TỰ LÀM MỚI ========================
 _tls_context = ssl.create_default_context()
 
 
 class _KeepAliveClient:
-    """Duy trì 1 kết nối HTTPS keep-alive theo host để bỏ qua bước bắt tay TLS lặp lại."""
+    """Duy trì kết nối HTTPS theo host và tự mở mới nếu kết nối đã idle quá lâu."""
 
     def __init__(self, host: str):
         self.host = host
         self._lock = threading.Lock()
         self._conn: http.client.HTTPSConnection | None = None
+        self._last_used: float = 0.0
+
+    def _close_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
 
     def post(self, path: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
         req_headers = {
@@ -257,27 +253,25 @@ class _KeepAliveClient:
             **headers,
         }
         with self._lock:
+            if self._conn is not None and (time.monotonic() - self._last_used) > KEEPALIVE_MAX_IDLE_S:
+                self._close_locked()
             for attempt in range(2):
-                conn = self._conn
-                if conn is None:
-                    conn = http.client.HTTPSConnection(self.host, 443, timeout=timeout, context=_tls_context)
-                    self._conn = conn
+                if self._conn is None:
+                    self._conn = http.client.HTTPSConnection(
+                        self.host, 443, timeout=timeout, context=_tls_context
+                    )
                 else:
-                    conn.timeout = timeout
+                    self._conn.timeout = timeout
                 try:
-                    conn.request("POST", path, body=body, headers=req_headers)
-                    resp = conn.getresponse()
+                    self._conn.request("POST", path, body=body, headers=req_headers)
+                    resp = self._conn.getresponse()
                     data = resp.read()
+                    self._last_used = time.monotonic()
                     if resp.will_close:
-                        conn.close()
-                        self._conn = None
+                        self._close_locked()
                     return resp.status, data
                 except (http.client.HTTPException, OSError):
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                    self._conn = None
+                    self._close_locked()
                     if attempt == 1:
                         raise
         raise RuntimeError(f"HTTPS connection failed ({self.host})")
@@ -301,8 +295,8 @@ _COMMAND_PATTERNS = (rf"{_VERB} (?:the )?{_NOUN}", rf"{_NOUN} (?P<verb>on|off)")
 # Từ đệm lịch sự có thể xuất hiện quanh câu lệnh; tuyệt đối không chứa từ phủ định.
 _FILLERS = {
     "hay", "ban", "oi", "giup", "gium", "ho", "cho", "toi", "minh", "em",
-    "voi", "di", "nhe", "nha", "nao", "a", "len", "xuong", "cai", "chiec",
-    "trang", "please",
+    "anh", "chi", "voi", "di", "nhe", "nha", "nao", "a", "da", "vang",
+    "len", "xuong", "cai", "chiec", "trang", "nay", "kia", "please",
 }
 
 
@@ -333,9 +327,9 @@ def parse_voice_command(text: str) -> tuple[ActuatorRequest | None, str]:
     return None, f"Chưa hiểu lệnh: \"{text.strip()}\". Chỉ hỗ trợ: bật đèn, tắt đèn, bật quạt, tắt quạt."
 
 
-# ======================== 5. TẦNG 2: GỌI CLOUD STT (GROQ WHISPER & GEMINI) ========================
+# ======================== 5. CLOUD STT: GROQ WHISPER & GEMINI FLASH-LITE ========================
 def transcribe_with_gemini(wav_bytes: bytes, api_key: str) -> str:
-    """Chép nguyên văn tiếng Việt bằng Gemini (giữ nguyên từ phủ định để parser kiểm tra)."""
+    """Chép nguyên văn tiếng Việt bằng Gemini (giữ nguyên từ phủ định, không giới hạn maxOutputTokens)."""
     payload = {
         "contents": [
             {
@@ -348,9 +342,10 @@ def transcribe_with_gemini(wav_bytes: bytes, api_key: str) -> str:
                     },
                     {
                         "text": (
-                            "Chép nguyên văn toàn bộ câu tiếng Việt ngắn nghe được, giữ nguyên từ phủ định "
-                            "(đừng, không, chưa, khỏi, thôi) và mọi từ phụ. Chỉ trả đúng văn bản nghe được. "
-                            "Nếu im lặng hoặc không nghe rõ, trả: không rõ"
+                            "Chép nguyên văn toàn bộ câu tiếng Việt ngắn nghe được trong đoạn âm thanh, "
+                            "giữ nguyên các từ phủ định (đừng, không, chưa, khỏi, thôi) và mọi từ phụ. "
+                            "Chỉ trả về đúng câu nghe được, không giải thích. "
+                            "Nếu chỉ có im lặng hoặc tiếng ồn không rõ lời, trả về: không rõ"
                         )
                     },
                 ]
@@ -367,7 +362,7 @@ def transcribe_with_gemini(wav_bytes: bytes, api_key: str) -> str:
     }
     body = json.dumps(payload).encode("utf-8")
     deadline = time.monotonic() + TOTAL_TIMEOUT_S
-    last_error = RuntimeError("Không có model Gemini khả dụng.")
+    last_error: RuntimeError | None = None
     for model in GEMINI_MODELS:
         remaining = deadline - time.monotonic()
         if remaining < 2.0:
@@ -386,18 +381,25 @@ def transcribe_with_gemini(wav_bytes: bytes, api_key: str) -> str:
                     break
                 continue
             data = json.loads(raw.decode("utf-8"))
-            candidates = data.get("candidates") or [{}]
+            candidates = data.get("candidates") or []
+            if not candidates:
+                last_error = RuntimeError(f"Gemini ({model}) không trả về kết quả.")
+                continue
+            finish_reason = candidates[0].get("finishReason")
             parts = candidates[0].get("content", {}).get("parts", [])
             answer = "".join(str(p.get("text", "")) for p in parts if not p.get("thought")).strip()
-            answer = answer.splitlines()[0].strip(' "\'.') if answer else ""
+            answer = answer.splitlines()[0].strip(' "\'.!?,') if answer else ""
+            if finish_reason != "STOP" and not answer:
+                last_error = RuntimeError(f"Gemini ({model}) dừng sớm ({finish_reason}).")
+                continue
             return answer or UNKNOWN
         except (http.client.HTTPException, OSError, ValueError) as exc:
             last_error = RuntimeError(f"Không kết nối được Gemini STT ({model}): {exc}")
-    raise last_error
+    raise last_error or RuntimeError("Không có model Gemini khả dụng.")
 
 
 def transcribe_with_groq(wav_bytes: bytes, groq_api_key: str) -> str:
-    """Chép nguyên văn tiếng Việt bằng Groq Whisper-large-v3-turbo qua kết nối keep-alive."""
+    """Chép nguyên văn tiếng Việt bằng Groq Whisper-large-v3-turbo (verbose_json chống ảo giác + retry)."""
     boundary = "----ClassroomVoiceBoundary9f3a"
     parts = [
         f"--{boundary}\r\n"
@@ -410,8 +412,11 @@ def transcribe_with_groq(wav_bytes: bytes, groq_api_key: str) -> str:
         f'Content-Disposition: form-data; name="temperature"\r\n\r\n'
         f"0\r\n".encode("utf-8"),
         f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="response_format"\r\n\r\n'
+        f"verbose_json\r\n".encode("utf-8"),
+        f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="prompt"\r\n\r\n'
-        f"bật đèn, tắt đèn, bật quạt, tắt quạt, đừng bật đèn, không tắt quạt\r\n".encode("utf-8"),
+        f"đèn, quạt, bật, tắt, đừng, không\r\n".encode("utf-8"),
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="command.wav"\r\n'
         f"Content-Type: audio/wav\r\n\r\n".encode("utf-8"),
@@ -419,26 +424,38 @@ def transcribe_with_groq(wav_bytes: bytes, groq_api_key: str) -> str:
         f"\r\n--{boundary}--\r\n".encode("utf-8"),
     ]
     body = b"".join(parts)
-    try:
-        status, raw = _groq_http.post(
-            GROQ_PATH,
-            body=body,
-            headers={
-                "Authorization": f"Bearer {groq_api_key}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-            },
-            timeout=ATTEMPT_TIMEOUT_S,
-        )
-        if status >= 400:
-            detail = raw.decode("utf-8", errors="ignore")[:200]
-            raise RuntimeError(f"Lỗi Groq STT ({status}): {detail}")
-        data = json.loads(raw.decode("utf-8"))
-        return str(data.get("text", "")).strip() or UNKNOWN
-    except (http.client.HTTPException, OSError, ValueError) as exc:
-        raise RuntimeError(f"Không kết nối được Groq STT: {exc}") from exc
+    headers = {
+        "Authorization": f"Bearer {groq_api_key}",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+
+    last_error: RuntimeError | None = None
+    for attempt in range(2):
+        try:
+            status, raw = _groq_http.post(GROQ_PATH, body=body, headers=headers, timeout=ATTEMPT_TIMEOUT_S)
+            if status >= 400:
+                detail = raw.decode("utf-8", errors="ignore")[:200]
+                last_error = RuntimeError(f"Lỗi Groq STT ({status}): {detail}")
+                if status not in RETRYABLE or attempt == 1:
+                    raise last_error
+                time.sleep(0.25)
+                continue
+            data = json.loads(raw.decode("utf-8"))
+            segments = data.get("segments") or []
+            if segments and all(float(seg.get("no_speech_prob", 0.0)) >= 0.85 for seg in segments):
+                logger.info("Voice: groq ignored high no_speech_prob segments")
+                return UNKNOWN
+            text = str(data.get("text", "")).strip()
+            return text or UNKNOWN
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            last_error = RuntimeError(f"Không kết nối được Groq STT: {exc}")
+            if attempt == 1:
+                raise last_error from exc
+            time.sleep(0.25)
+    raise last_error or RuntimeError("Lỗi Groq STT không xác định.")
 
 
-# ======================== 6. ĐIỀU PHỐI 2 TẦNG (VOSK -> GROQ / GEMINI) ========================
+# ======================== 6. ĐIỀU PHỐI 3 TẦNG ƯU TIÊN ĐỘ ỔN ĐỊNH ========================
 def transcribe_wav(
     wav_bytes: bytes,
     gemini_api_key: str = "",
@@ -451,57 +468,51 @@ def transcribe_wav(
         return UNKNOWN
 
     fmt_name = "ulaw" if decoded.audio_format == 7 else "pcm16"
-    has_cloud = bool(gemini_api_key or groq_api_key)
-    local_info = "vosk=disabled"
-
-    if model is not None:
-        local = recognize_local(decoded.pcm16k, model, has_cloud=has_cloud)
-        local_info = f"vosk={local.text!r}({local.words}, {local.elapsed_ms:.0f}ms)"
-        if local.decision == "accept":
-            logger.info(
-                "Voice: fmt=%s/%dHz dur=%dms %s -> local_accept",
-                fmt_name, decoded.original_rate, decoded.duration_ms, local_info,
-            )
-            return local.text
-        if local.decision == "reject":
-            logger.info(
-                "Voice: fmt=%s/%dHz dur=%dms %s -> local_reject",
-                fmt_name, decoded.original_rate, decoded.duration_ms, local_info,
-            )
-            return UNKNOWN
-        if not has_cloud:
-            logger.info(
-                "Voice: fmt=%s/%dHz dur=%dms %s -> local_ambiguous (no cloud keys)",
-                fmt_name, decoded.original_rate, decoded.duration_ms, local_info,
-            )
-            return UNKNOWN
-
-    # Fallback sang Cloud STT bằng WAV PCM 16 kHz đã chuẩn hóa âm lượng.
-    # Ưu tiên Groq Whisper (chuyên ASR, ~250-450 ms), lỗi tự động chuyển sang Gemini.
-    cloud_wav = encode_pcm16k_wav(decoded.pcm16k)
     providers = []
     if groq_api_key:
         providers.append(("groq", transcribe_with_groq, groq_api_key))
     if gemini_api_key:
         providers.append(("gemini", transcribe_with_gemini, gemini_api_key))
 
-    if not providers:
-        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY (hoặc GROQ_API_KEY) trên server.")
+    # Tầng 1 & 2 (Ưu tiên độ ổn định): gửi thẳng WAV PCM 16 kHz đã chuẩn hóa lên Cloud STT.
+    if providers:
+        cloud_wav = encode_pcm16k_wav(decoded.pcm16k)
+        last_error: RuntimeError | None = None
+        for name, fn, key in providers:
+            t0 = time.perf_counter()
+            try:
+                transcript = fn(cloud_wav, key)
+                cloud_ms = (time.perf_counter() - t0) * 1000.0
+                logger.info(
+                    "Voice: fmt=%s/%dHz dur=%dms -> cloud_%s=%r (%.0fms)",
+                    fmt_name, decoded.original_rate, decoded.duration_ms, name, transcript, cloud_ms,
+                )
+                return transcript
+            except RuntimeError as exc:
+                last_error = exc
+                logger.warning("Voice: cloud_%s failed (%s), trying fallback", name, exc)
 
-    last_error: RuntimeError | None = None
-    for name, fn, key in providers:
-        t0 = time.perf_counter()
-        try:
-            transcript = fn(cloud_wav, key)
-            cloud_ms = (time.perf_counter() - t0) * 1000.0
+        # Tầng 3 (Dự phòng khẩn cấp): nếu toàn bộ Cloud STT lỗi, dùng Vosk cục bộ thay vì thất bại.
+        if model is not None:
+            local = recognize_local(decoded.pcm16k, model)
             logger.info(
-                "Voice: fmt=%s/%dHz dur=%dms %s -> cloud_%s=%r (%.0fms)",
-                fmt_name, decoded.original_rate, decoded.duration_ms, local_info, name, transcript, cloud_ms,
+                "Voice: fmt=%s/%dHz dur=%dms cloud_failed -> vosk_fallback=%r(%s, %.0fms, %s)",
+                fmt_name, decoded.original_rate, decoded.duration_ms,
+                local.text, local.words, local.elapsed_ms, local.decision,
             )
-            return transcript
-        except RuntimeError as exc:
-            last_error = exc
-            logger.warning("Voice: cloud_%s failed (%s), trying next provider", name, exc)
+            return local.text if local.decision == "accept" else UNKNOWN
 
-    assert last_error is not None
-    raise last_error
+        assert last_error is not None
+        raise last_error
+
+    # Chế độ thuần offline (chưa cấu hình GEMINI_API_KEY / GROQ_API_KEY).
+    if model is not None:
+        local = recognize_local(decoded.pcm16k, model)
+        logger.info(
+            "Voice: fmt=%s/%dHz dur=%dms -> vosk_offline=%r(%s, %.0fms, %s)",
+            fmt_name, decoded.original_rate, decoded.duration_ms,
+            local.text, local.words, local.elapsed_ms, local.decision,
+        )
+        return local.text if local.decision == "accept" else UNKNOWN
+
+    raise RuntimeError("Chưa cấu hình GEMINI_API_KEY / GROQ_API_KEY và thiếu model Vosk cục bộ.")

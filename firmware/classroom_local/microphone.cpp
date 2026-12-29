@@ -3,8 +3,8 @@
 // - Đọc bus I2S 16 kHz / 32-bit stereo (kênh trái) liên tục trên Core 1.
 // - Lọc thông cao (~100 Hz) loại DC/tiếng ù, giữ nguyên 16 kHz và nén G.711 mu-law 8-bit
 //   (dải động logarit 14-bit, không clipping khi nói gần, nhẹ bằng 1/2 PCM 16-bit).
-// - Bỏ 50 ms đầu tránh tiếng click nút bấm, VAD nền động (không kẹt khi quạt chạy)
-//   và tự cắt khoảng lặng thừa đầu/cuối trước khi gửi lên server.
+// - Bỏ 50 ms đầu tránh tiếng click nút bấm, VAD nền động ưu tiên độ ổn định (chờ 500 ms
+//   yên lặng sau lời nói để không bao giờ cắt cụt từ thứ hai) và giữ lề rộng khi trim.
 // ============================================================================
 #include "microphone.h"
 #include <Arduino.h>
@@ -40,9 +40,9 @@ constexpr float kHighPass = 0.96f;
 // Discard the first 50 ms after trigger to suppress mechanical switch clicks.
 constexpr size_t kClickSkipSamples = kRecordingRate / 20;
 
-// 20 ms VAD frames (320 samples @ 16 kHz). Max 2.3 s = 115 frames.
+// 20 ms VAD frames (320 samples @ 16 kHz). Max 2.5 s = 125 frames.
 constexpr size_t kFrameSamples = kRecordingRate / 50;
-constexpr size_t kMaxFrames = 125;
+constexpr size_t kMaxFrames = 130;
 uint16_t frameLevels[kMaxFrames];
 uint32_t frameAbsSum = 0;
 size_t frameSamplePos = 0;
@@ -76,11 +76,10 @@ struct VadStats {
     int lastActive;
     size_t active;
     size_t trailing;
-    unsigned bursts;
 };
 
 VadStats analyzeFrames(size_t frames) {
-    VadStats stats{65535, 45, 30, 0, -1, -1, 0, 0, 0};
+    VadStats stats{65535, 30, 22, 0, -1, -1, 0, 0};
     if (frames < 3) {
         for (size_t i = 0; i < frames; ++i) {
             if (frameLevels[i] > stats.peakLevel) stats.peakLevel = frameLevels[i];
@@ -99,48 +98,39 @@ VadStats analyzeFrames(size_t frames) {
         if (frameLevels[i] > stats.peakLevel) stats.peakLevel = frameLevels[i];
     }
 
-    stats.threshold = std::max<uint32_t>(45, (stats.floorLevel * 12) / 5 + 18);
-    stats.quiet = std::max<uint32_t>(30, (stats.floorLevel * 8) / 5 + 12);
+    stats.threshold = std::max<uint32_t>(30, (stats.floorLevel * 12) / 5 + 14);
+    stats.quiet = std::max<uint32_t>(22, (stats.floorLevel * 8) / 5 + 10);
 
     while (stats.trailing < frames && frameLevels[frames - 1 - stats.trailing] < stats.quiet) {
         ++stats.trailing;
     }
 
-    size_t run = 0;
-    size_t gap = 0;
     for (size_t i = 0; i < frames - stats.trailing; ++i) {
         if (frameLevels[i] >= stats.threshold) {
             if (stats.firstActive < 0) stats.firstActive = static_cast<int>(i);
             stats.lastActive = static_cast<int>(i);
             ++stats.active;
-            gap = 0;
-            if (++run == 4) ++stats.bursts;  // 80 ms sustained speech
-        } else if (++gap >= 3) {             // 60 ms inter-syllable pause
-            run = 0;
         }
     }
     return stats;
 }
 
 bool speechEnded(size_t frames) {
-    if (frames < 28 || frames > kMaxFrames) {  // Minimum 560 ms after click skip.
+    // Reliability-first VAD: never stop before 1.0 s (50 frames) so normal speech is never clipped.
+    if (frames < 50 || frames > kMaxFrames) {
         return false;
     }
     const VadStats stats = analyzeFrames(frames);
-    // Stop early at 1.8 s if the user stayed silent.
-    if (frames >= 90 && stats.active < 3) {
+    // Stop at 2.0 s if the user remained silent.
+    if (frames >= 100 && stats.active < 3) {
         return true;
     }
-    if (stats.firstActive < 0 || stats.trailing < 13) {  // Need at least 260 ms quiet tail.
+    if (stats.firstActive < 0) {
         return false;
     }
     const size_t speechSpan = static_cast<size_t>(stats.lastActive - stats.firstActive + 1);
-    // Two distinct syllables (typical Vietnamese 2-word command) -> stop after 260 ms quiet.
-    if (stats.bursts >= 2 && speechSpan >= 17 && stats.active >= 10) {
-        return true;
-    }
-    // Single continuous speech envelope -> stop after 340 ms quiet.
-    return stats.active >= 14 && speechSpan >= 19 && stats.trailing >= 17;
+    // Require >= 240 ms active speech spanning >= 400 ms AND 500 ms continuous trailing silence.
+    return stats.active >= 12 && speechSpan >= 20 && stats.trailing >= 25;
 }
 
 // ======================== 2. TASK ĐỌC MICRO NỀN (CHẠY TRÊN CORE 1) ========================
@@ -276,14 +266,13 @@ size_t finishRecording(int& level) {
     const VadStats stats = analyzeFrames(totalFrames);
     level = static_cast<int>(stats.peakLevel);
 
-    // Trim long leading/trailing silence (keep 120 ms before speech and 160 ms after)
-    // to shrink HTTPS payload and speed up server-side decoding.
+    // Keep generous padding (200 ms before speech and 300 ms after) so initial/final consonants are intact.
     if (stats.firstActive >= 0 && stats.lastActive >= stats.firstActive) {
-        const size_t startFrame = stats.firstActive > 6 ? static_cast<size_t>(stats.firstActive - 6) : 0;
-        const size_t endFrame = std::min(totalFrames, static_cast<size_t>(stats.lastActive + 9));
+        const size_t startFrame = stats.firstActive > 10 ? static_cast<size_t>(stats.firstActive - 10) : 0;
+        const size_t endFrame = std::min(totalFrames, static_cast<size_t>(stats.lastActive + 16));
         const size_t startByte = startFrame * kFrameSamples;
         const size_t trimmedBytes = (endFrame - startFrame) * kFrameSamples;
-        if (trimmedBytes >= kFrameSamples * 12 && startByte + trimmedBytes <= recWritten) {
+        if (trimmedBytes >= kFrameSamples * 15 && startByte + trimmedBytes <= recWritten) {
             if (startByte > 0) {
                 memmove(recBuffer, recBuffer + startByte, trimmedBytes);
             }

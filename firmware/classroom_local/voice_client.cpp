@@ -1,9 +1,9 @@
 // ============================================================================
 // MODULE ĐIỀU KHIỂN GIỌNG NÓI TRÊN ESP32 (VOICE CLIENT -> RENDER HTTPS)
-// - Thu tối đa 2.3 giây âm thanh WAV G.711 mu-law 8-bit 16 kHz (36.8 KB) vào bộ đệm tĩnh,
-//   tự dừng sớm và cắt khoảng lặng thừa để payload thực tế chỉ ~12-20 KB.
-// - Tạm dừng MQTT TLS (giải phóng ~45 KB RAM) và bắt tay HTTPS song song lúc người dùng đang nói.
-// - Gửi POST /api/voice/audio kèm X-Voice-Token, nhận lệnh trực tiếp (fan/led) và báo lên OLED.
+// - Ưu tiên độ ổn định: thu âm hoàn tất trước (tránh xung dòng RF Wi-Fi/TLS làm nhiễu mic
+//   và không ngắt MQTT nếu không có tiếng nói), sau đó mới tạm dừng MQTT và gửi HTTPS sạch.
+// - Thu tối đa 2.5 giây WAV G.711 mu-law 8-bit 16 kHz (40 KB), tự dừng sau 500 ms yên lặng.
+// - Tự động thử lại bằng socket TLS mới hoàn toàn khi gặp lỗi mạng hoặc lỗi tạm thời 5xx.
 // ============================================================================
 #include "voice_client.h"
 #include "classroom_mqtt.h"
@@ -31,7 +31,7 @@ void showStatus(const char* text);
 namespace {
 // ======================== 1. BỘ ĐỆM WAV MU-LAW TĨNH & BIẾN TRẠNG THÁI ========================
 constexpr uint32_t kSampleRate = microphone::kRecordingRate;
-constexpr size_t kRecordBytes = (kSampleRate * 23) / 10;  // Max 2.3 s @ 16 kHz mu-law (36,800 B).
+constexpr size_t kRecordBytes = (kSampleRate * 25) / 10;  // Max 2.5 s @ 16 kHz mu-law (40,000 B).
 constexpr size_t kHeaderBytes = 44;
 uint8_t wavBuffer[kHeaderBytes + kRecordBytes];
 std::atomic<bool> busy{false};
@@ -41,7 +41,7 @@ bool hasPendingAction = false;
 Action pendingAction{};
 
 constexpr uint32_t kStatusMs = 4000;
-constexpr int kMinSpeechLevel = 45;  // Peak 20 ms frame level in >> 7 scale; see Render logs.
+constexpr int kMinSpeechLevel = 28;  // Peak 20 ms frame level in >> 7 scale; allows quiet/distant speech.
 std::atomic<const char*> status{nullptr};
 std::atomic<uint32_t> statusMs{0};
 std::atomic<bool> listening{false};
@@ -76,20 +76,14 @@ void writeMulawWavHeader(uint8_t* header, uint32_t dataBytes) {
     writeLe32(header + 40, dataBytes);
 }
 
-// HTTPClient::begin() closes an already connected socket on a host change.
-// Parse the URL first, then use the same connection path as POST during capture.
-class VoiceHttpClient : public HTTPClient {
-public:
-    using HTTPClient::connect;
-};
-
 struct VoiceNetworkGuard {
     const wifi_ps_type_t previousSleep = WiFi.getSleep();
 
     VoiceNetworkGuard() {
-        // Receive TLS and HTTP packets immediately while the mic is active.
         if (previousSleep != WIFI_PS_NONE) WiFi.setSleep(WIFI_PS_NONE);
         classroom::pauseNetwork();
+        // Give lwIP/mbedTLS a brief moment to reclaim MQTT TLS heap before opening HTTPS.
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
     ~VoiceNetworkGuard() {
         if (previousSleep != WIFI_PS_NONE) WiFi.setSleep(previousSleep);
@@ -103,9 +97,12 @@ void fail(const char* text, int error) {
     Serial.printf("Voice: %s (%d)\n", text, error);
 }
 
-// ======================== 3. LUỒNG THU ÂM, GỬI HTTPS VÀ NHẬN LỆNH ========================
-// All TLS objects live in this function so their destructors run BEFORE
-// vTaskDelete(), which never returns. Otherwise every command leaks a session.
+bool isRetryableHttpCode(int code) {
+    return code < 0 || code == 408 || code == 502 || code == 503 || code == 504;
+}
+
+// ======================== 3. LUỒNG THU ÂM -> GỬI HTTPS SẠCH -> NHẬN LỆNH ========================
+// All TLS objects live in local scopes so their destructors run BEFORE vTaskDelete().
 void runCommand() {
     const uint32_t startedMs = commandPressedMs;
     if (!microphone::startRecording(wavBuffer + kHeaderBytes, kRecordBytes)) {
@@ -114,68 +111,68 @@ void runCommand() {
     }
     listening.store(true);
 
-    const uint32_t pauseStartMs = millis();
-    VoiceNetworkGuard networkGuard;
-    const uint32_t pausedMs = millis();
-    NetworkClientSecure client;
-    client.setInsecure();  // Saves RAM, but does not verify the server certificate.
-    client.setHandshakeTimeout(10);
-    VoiceHttpClient http;
-    http.setReuse(true);
-    http.setConnectTimeout(8000);
-    http.setTimeout(30000);
-    const bool initialized = http.begin(client, credentials::kVoiceApiUrl);
-    const bool preconnected = initialized && http.connect();
-    const uint32_t connectedMs = millis();
-    if (preconnected) client.setNoDelay(true);
-
+    // Step 1: Finish recording completely before starting HTTPS to avoid RF power-rail noise
+    // on the INMP441 and avoid pausing MQTT unnecessarily when no speech is detected.
     int level = 0;
     const size_t dataBytes = microphone::finishRecording(level);
     listening.store(false);
     showStatus("WAIT SERVER");
     if (!dataBytes) {
-        client.stop();
         fail("MIC FAIL", -101);
         return;
     }
     if (level < kMinSpeechLevel) {
-        client.stop();
         fail("SPEAK LOUDER", -102);
         return;
     }
 
-    if (!initialized) {
-        fail("CONN FAIL", -1);
-        return;
-    }
     writeMulawWavHeader(wavBuffer, dataBytes);
-    http.setConnectTimeout(12000);
-    char diagnostics[96];
     const uint32_t audioMs = dataBytes * 1000 / kSampleRate;
+
+    // Step 2: Pause MQTT TLS, then upload over a fresh HTTPS session with clean retry.
+    const uint32_t pauseStartMs = millis();
+    VoiceNetworkGuard networkGuard;
+    const uint32_t pausedMs = millis();
+
+    char diagnostics[96];
     snprintf(diagnostics, sizeof(diagnostics), "level=%d,heap=%u,last=%d,audio_ms=%u,ready_ms=%u", level,
              static_cast<unsigned>(ESP.getFreeHeap()), lastError, audioMs, millis() - startedMs);
 
     int code = -1;
     String body;
-    const uint32_t postMs = millis();
+    const uint32_t postStartMs = millis();
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt > 0 && !http.begin(client, credentials::kVoiceApiUrl)) break;
+        NetworkClientSecure client;
+        client.setInsecure();  // Saves RAM, does not verify the server certificate.
+        client.setHandshakeTimeout(15);
+        HTTPClient http;
+        http.setReuse(false);
+        http.setConnectTimeout(12000);
+        http.setTimeout(30000);
+        if (!http.begin(client, credentials::kVoiceApiUrl)) {
+            code = -1;
+            break;
+        }
         http.addHeader("Content-Type", "audio/wav");
         http.addHeader("X-Voice-Token", credentials::kVoiceToken);
         http.addHeader("X-Device-Audio", diagnostics);
-        const uint32_t started = millis();
+        const uint32_t attemptStart = millis();
         code = http.POST(wavBuffer, kHeaderBytes + dataBytes);
-        if (code == 200) body = http.getString();
+        if (code == 200) {
+            body = http.getString();
+        }
         http.end();
         client.stop();
-        // Retry only quick transport failures. Safe: this endpoint only returns a decision.
-        if (attempt > 0 || code > 0 || millis() - started > 8000) break;
-        vTaskDelay(pdMS_TO_TICKS(150));
+
+        if (!isRetryableHttpCode(code) || attempt > 0 || millis() - attemptStart > 15000) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(350));
     }
 
-    Serial.printf("Voice: audio=%u ms (%u B), MQTT pause=%u ms, TLS=%u ms (ok=%d), ready=%u ms, POST=%u ms, code=%d\n",
-                  audioMs, static_cast<unsigned>(kHeaderBytes + dataBytes), pausedMs - pauseStartMs,
-                  connectedMs - pausedMs, preconnected, postMs - startedMs, millis() - postMs, code);
+    Serial.printf("Voice: audio=%u ms (%u B), level=%d, MQTT pause=%u ms, POST=%u ms, total=%u ms, code=%d\n",
+                  audioMs, static_cast<unsigned>(kHeaderBytes + dataBytes), level,
+                  pausedMs - pauseStartMs, millis() - postStartMs, millis() - startedMs, code);
     if (code != 200) {
         fail(code == 401 ? "BAD TOKEN"
              : code == 422 ? "NOT CLEAR"
